@@ -367,3 +367,19 @@
     (ok (eq :eof (grpc-protocol:grpc-recv s)))
     (ok (equalp (grpc-backend-http2:concat-frames '(#(1) #(2)))
                 (%slurp-request-pipe (mock-last-request http))))))
+
+(deftest concat-frames-single-pass
+  "#12: one allocation; frames parse back in order; a long list does not hit
+   CALL-ARGUMENTS-LIMIT."
+  (let* ((payloads (loop for i below 5000
+                         collect (make-array (mod i 7) :element-type '(unsigned-byte 8) :initial-element (mod i 256))))
+         (body (grpc-backend-http2:concat-frames payloads)))
+    (ok (= (length body) (loop for p in payloads sum (+ 5 (length p)))))
+    (let ((pos 0) (back '()))
+      (loop
+        (multiple-value-bind (payload next) (grpc-backend-http2:unframe-next body :start pos)
+          (unless payload (return))
+          (push payload back)
+          (setf pos next)))
+      (ok (equalp payloads (nreverse back)))))
+  (ok (= 0 (length (grpc-backend-http2:concat-frames '())))))

@@ -177,7 +177,7 @@
                                                   :timeout 5)))))
                                      (ok (equalp #(9 8 7) (%pb-decode-bytes out))))
                                  (error (e)
-                                   (note-failure "unary Ping" e)))))
+                                   (note-failure "unary Ping" e))))
                              (testing "server-stream Watch"
                                (handler-case
                                    (let ((msgs (%call-timeout
@@ -222,7 +222,7 @@
                                      (ok (equalp #(66) (%pb-decode-bytes (second msgs))))
                                      (ok (eq :eof (third msgs))))
                                  (error (e)
-                                   (note-failure "Chat" e))))))
+                                   (note-failure "Chat" e)))))))
                         (grpc-protocol:grpc-close ch))))))
             (when proc
               (ignore-errors (uiop:terminate-process proc :urgent t))

@@ -18,6 +18,16 @@ Part of [cl-stack](https://github.com/egao1980/cl-stack) agent-wire
     (grpc-protocol:grpc-close ch)))
 ```
 
+0.5.0:
+
+- **Frames are decoded in place.** With metadata `:response-class` and
+  protobuf-protocol ≥ 0.3.0 loaded, `grpc-call` / `grpc-recv` hand the codec
+  the HTTP/2 body plus the frame's bounds (`decode-octets … :start :end`)
+  instead of a copy of each payload. Compressed frames decode from the
+  decompressor's output. Raw-octet results (no `:response-class`, and the
+  accept side's `grpc-recv`) are still fresh copies: the body keeps growing
+  under them. `unframe-message` / `unframe-next` still return copies.
+
 0.4.0:
 
 - **TLS accept loop** (`grpc-serve`): unary + server-stream + client-stream +

@@ -383,3 +383,83 @@
           (setf pos next)))
       (ok (equalp payloads (nreverse back)))))
   (ok (= 0 (length (grpc-backend-http2:concat-frames '())))))
+
+;;; #12: frames are decoded in place from the (growing) HTTP/2 body.
+
+(defun %growing-body (payloads)
+  "PAYLOADS framed into an adjustable octet vector with a fill pointer, the
+   shape of http2's GET-BODY."
+  (let* ((flat (grpc-backend-http2:concat-frames payloads))
+         (body (make-array (* 2 (max 1 (length flat))) :element-type '(unsigned-byte 8)
+                                                       :adjustable t
+                                                       :fill-pointer (length flat))))
+    (replace body flat)
+    body))
+
+(defclass range-protobuf-backend (protobuf-protocol:protobuf-backend)
+  ((calls :initform '() :accessor range-protobuf-calls)))
+
+(defmethod protobuf-protocol:backend-decodes-octet-ranges-p ((backend range-protobuf-backend))
+  t)
+
+(defmethod protobuf-protocol:backend-decode-message ((backend range-protobuf-backend)
+                                                     source message-class &key (start 0) end)
+  (let ((end (or end (length source))))
+    (push (list source start end) (range-protobuf-calls backend))
+    (list message-class (coerce (subseq source start end) 'list))))
+
+(defun %stream-over (body &optional class)
+  (let* ((http (make-instance 'mock-http-backend :response-headers (%ok-headers)
+                                                 :response-body body))
+         (ch (grpc-protocol:grpc-connect "example.test:443" :credentials :ssl
+                                         :metadata (list :http-backend http))))
+    (grpc-protocol:grpc-stream ch "/pkg.Svc/Watch"
+                               :metadata (when class (list :response-class class)))))
+
+(deftest frame-bounds-in-place
+  (let ((body (%growing-body '(#(1 2) #(3)))))
+    (multiple-value-bind (s e c) (grpc-backend-http2::%frame-bounds body 0)
+      (ok (equal '(5 7 nil) (list s e c)))
+      (multiple-value-bind (s2 e2) (grpc-backend-http2::%frame-bounds body e)
+        (ok (equal '(12 13) (list s2 e2)))
+        (ok (null (grpc-backend-http2::%frame-bounds body e2)))))
+    ;; a frame whose payload has not fully arrived
+    (ok (null (grpc-backend-http2::%frame-bounds (subseq body 0 6) 0)))))
+
+(deftest stream-decodes-frames-in-place
+  (let* ((protobuf-protocol:*protobuf-backend* (make-instance 'range-protobuf-backend))
+         (body (%growing-body '(#(10 11) #(12))))
+         (s (%stream-over body 'pkg-msg)))
+    (grpc-protocol:grpc-send s #(9))
+    (ok (equal '(pkg-msg (10 11)) (grpc-protocol:grpc-recv s)))
+    (ok (equal '(pkg-msg (12)) (grpc-protocol:grpc-recv s)))
+    (ok (eq :eof (grpc-protocol:grpc-recv s)))
+    ;; the codec got the body itself with bounds, not a per-frame copy
+    (let ((calls (reverse (range-protobuf-calls protobuf-protocol:*protobuf-backend*))))
+      (ok (= 2 (length calls)))
+      (ok (every (lambda (c) (eq body (first c))) calls))
+      (ok (equal '((5 7) (12 13)) (mapcar #'rest calls))))))
+
+(deftest unary-decodes-in-place
+  (let* ((protobuf-protocol:*protobuf-backend* (make-instance 'range-protobuf-backend))
+         (body (%growing-body '(#(4 5 6))))
+         (http (make-instance 'mock-http-backend :response-headers (%ok-headers)
+                                                 :response-body body))
+         (ch (grpc-protocol:grpc-connect "example.test:443" :credentials :ssl
+                                         :metadata (list :http-backend http))))
+    (ok (equal '(pkg-msg (4 5 6))
+               (grpc-protocol:grpc-call ch "/pkg.Svc/Ping" #()
+                                        :metadata '(:response-class pkg-msg))))
+    (ok (equal (list (list body 5 8))
+               (range-protobuf-calls protobuf-protocol:*protobuf-backend*)))))
+
+(deftest raw-recv-returns-copies
+  ;; Without :response-class the caller keeps the payload while the body
+  ;; grows (and may move), so GRPC-RECV still copies.
+  (let* ((body (%growing-body '(#(1 2 3) #(4))))
+         (s (%stream-over body)))
+    (grpc-protocol:grpc-send s #(9))
+    (let ((a (grpc-protocol:grpc-recv s)))
+      (fill body 0)
+      (ok (equalp #(1 2 3) a))
+      (ok (typep a '(simple-array (unsigned-byte 8) (*)))))))

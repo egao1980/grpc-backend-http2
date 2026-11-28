@@ -33,12 +33,28 @@
                   :status :invalid-argument
                   :message "request must be octets or a proto message"))))))
 
-(defun %decode (octets class)
-  (let ((decode (and (find-package '#:protobuf-protocol)
-                     (find-symbol "DECODE-OCTETS" '#:protobuf-protocol))))
-    (if (and decode (fboundp decode))
-        (funcall decode octets class)
-        octets)))
+(defun %protobuf-symbol (name)
+  (let ((sym (and (find-package '#:protobuf-protocol)
+                  (find-symbol name '#:protobuf-protocol))))
+    (and sym (fboundp sym) sym)))
+
+(defun %payload-copy (octets start end)
+  "OCTETS[START, END) as a vector the caller may keep."
+  (if (and (zerop start) (= end (length octets)) (typep octets 'simple-array))
+      octets
+      (subseq octets start end)))
+
+(defun %decode (octets class &optional (start 0) (end (length octets)))
+  "OCTETS[START, END) decoded as CLASS (protobuf-protocol, when loaded), else
+   a copy of those octets. protobuf-protocol 0.3.0+ (it exports
+   BACKEND-DECODES-OCTET-RANGES-P) decodes the range in place: no per-message
+   copy (#12). Older versions get a copy of the range."
+  (let ((decode (%protobuf-symbol "DECODE-OCTETS")))
+    (cond
+      ((null decode) (%payload-copy octets start end))
+      ((%protobuf-symbol "BACKEND-DECODES-OCTET-RANGES-P")
+       (funcall decode octets class :start start :end end))
+      (t (funcall decode (%payload-copy octets start end) class)))))
 
 (defun %normalize-method (method)
   (let ((s (string method)))
@@ -93,16 +109,24 @@
 (defun %response-encoding (res)
   (parse-grpc-encoding (%header (http-protocol:response-headers res) "grpc-encoding")))
 
+(defun %frame-payload (buf start end compressed-p encoding)
+  "The payload BUF[START, END) of one frame as (values octets start end).
+   Uncompressed: BUF itself, so the decoder reads it in place. Compressed:
+   the decompressor's output, from 0."
+  (cond
+    ((not compressed-p) (values buf start end))
+    ((or (null encoding) (eq encoding :identity))
+     (error 'grpc-protocol:grpc-error
+            :status :internal
+            :message "compressed grpc frame without grpc-encoding"))
+    (t
+     (let ((out (decompress-payload encoding (subseq buf start end))))
+       (values out 0 (length out))))))
+
 (defun %unframe-response (octets encoding)
-  (multiple-value-bind (payload compressed-p)
-      (unframe-message octets)
-    (cond
-      ((not compressed-p) payload)
-      ((or (null encoding) (eq encoding :identity))
-       (error 'grpc-protocol:grpc-error
-              :status :internal
-              :message "compressed grpc frame without grpc-encoding"))
-      (t (decompress-payload encoding payload)))))
+  "The unary response payload as (values octets start end); see %FRAME-PAYLOAD."
+  (multiple-value-bind (buf start end compressed-p) (%unframe-bounds octets)
+    (%frame-payload buf start end compressed-p encoding)))
 
 (defun %ensure-http-backend (channel)
   (or (http2-channel-http-backend channel)
@@ -208,12 +232,13 @@
                           (format nil "grpc-status ~A (HTTP ~A)"
                                   status (http-protocol:response-status res)))
              :details res))
-    (let ((octets (%unframe-response (%response-octets (http-protocol:response-body res))
-                                     (%response-encoding res)))
-          (class (getf merged :response-class)))
-      (if class
-          (%decode octets class)
-          octets))))
+    (multiple-value-bind (octets start end)
+        (%unframe-response (%response-octets (http-protocol:response-body res))
+                           (%response-encoding res))
+      (let ((class (getf merged :response-class)))
+        (if class
+            (%decode octets class start end)
+            (%payload-copy octets start end))))))
 
 (defclass http2-grpc-stream (grpc-protocol:grpc-stream)
   ((url :initarg :url :accessor http2-stream-url)
@@ -454,16 +479,10 @@
     (%raise-if-bad-status res)
     stream))
 
-(defun %decode-frame-payload (payload compressed-p encoding)
-  (cond
-    ((not compressed-p) payload)
-    ((or (null encoding) (eq encoding :identity))
-     (error 'grpc-protocol:grpc-error
-            :status :internal
-            :message "compressed grpc frame without grpc-encoding"))
-    (t (decompress-payload encoding payload))))
-
 (defun %read-one-frame (stream)
+  "Next frame of STREAM's response: :eof, or (values octets start end), the
+   payload being OCTETS[START, END). For an in-memory body that is the body
+   itself, valid until more DATA is appended: decode or copy at once."
   (let ((body (http2-stream-body stream))
         (encoding (%stream-response-encoding stream)))
     (cond
@@ -489,20 +508,21 @@
                   (error 'grpc-protocol:grpc-error
                          :status :internal
                          :message "truncated grpc frame"))
-                (%decode-frame-payload payload compressed encoding)))))))
+                (%frame-payload payload 0 len compressed encoding)))))))
       (t
-       (multiple-value-bind (payload next compressed-p)
-           (unframe-next body :start (http2-stream-body-pos stream))
-         (cond
-           ((null payload)
-            (if (>= (http2-stream-body-pos stream) (length body))
-                :eof
-                (error 'grpc-protocol:grpc-error
-                       :status :internal
-                       :message "truncated grpc frame")))
-           (t
-            (setf (http2-stream-body-pos stream) next)
-            (%decode-frame-payload payload compressed-p encoding))))))))
+       (let ((body (%body-octets body)))
+         (multiple-value-bind (start end compressed-p)
+             (%frame-bounds body (http2-stream-body-pos stream))
+           (cond
+             ((null start)
+              (if (>= (http2-stream-body-pos stream) (length body))
+                  :eof
+                  (error 'grpc-protocol:grpc-error
+                         :status :internal
+                         :message "truncated grpc frame")))
+             (t
+              (setf (http2-stream-body-pos stream) end)
+              (%frame-payload body start end compressed-p encoding)))))))))
 
 (defmethod grpc-protocol:grpc-send ((stream http2-grpc-stream) message &key end)
   (when (or (grpc-protocol:grpc-stream-closed-p stream)
@@ -530,7 +550,7 @@
     (%start-http stream))
   (if (http2-stream-eof-p stream)
       :eof
-      (let ((frame (%read-one-frame stream)))
+      (multiple-value-bind (frame start end) (%read-one-frame stream)
         (if (eq frame :eof)
             (progn
               (setf (http2-stream-eof-p stream) t)
@@ -540,8 +560,8 @@
               :eof)
             (let ((class (getf (http2-stream-metadata stream) :response-class)))
               (if class
-                  (%decode frame class)
-                  frame))))))
+                  (%decode frame class start end)
+                  (%payload-copy frame start end)))))))
 
 (defmethod grpc-protocol:grpc-close ((stream http2-grpc-stream) &key)
   (ignore-errors (%half-close stream))

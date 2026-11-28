@@ -24,57 +24,76 @@
     (replace out payload :start1 5)
     out))
 
-(defun unframe-message (octets)
-  "Return (values payload compressed-p) from a single gRPC frame.
-   Empty/missing body → empty payload. Does not decompress. The payload is a
-   copy: codecs take whole octet vectors, and stream bodies keep growing.
-   Views need codecs that take (octets start end) (arrow-protocol#8, phase 4)."
-  (let ((buf (cond
-               ((null octets)
-                (make-array 0 :element-type '(unsigned-byte 8)))
-               ((and (vectorp octets) (not (stringp octets)))
-                (coerce octets '(vector (unsigned-byte 8))))
-               (t
-                (error 'grpc-protocol:grpc-error
-                       :status :internal
-                       :message "gRPC response body must be octets")))))
+(defun %frame-bounds (octets start)
+  "Bounds of the gRPC frame at START in OCTETS, an octet vector (adjustable
+   with a fill pointer is fine). Incomplete → NIL. Else
+   (values payload-start payload-end compressed-p): the payload is
+   OCTETS[payload-start, payload-end), and the next frame starts at
+   payload-end. No copy: the bounds are valid until OCTETS is next appended
+   to (an HTTP/2 body grows, and may move, under the read index)."
+  (declare (type fixnum start))
+  (let ((end (length octets)))
+    (when (< (- end start) 5)
+      (return-from %frame-bounds nil))
+    (let* ((flag (aref octets start))
+           (n (+ (ash (aref octets (+ start 1)) 24)
+                 (ash (aref octets (+ start 2)) 16)
+                 (ash (aref octets (+ start 3)) 8)
+                 (aref octets (+ start 4))))
+           (payload-start (+ start 5))
+           (payload-end (+ payload-start n)))
+      (when (> payload-end end)
+        (return-from %frame-bounds nil))
+      (values payload-start payload-end (plusp (logand flag 1))))))
+
+(defun %body-octets (octets)
+  "OCTETS as an octet vector (NIL → empty). Not copied when it already is one."
+  (cond
+    ((null octets)
+     (make-array 0 :element-type '(unsigned-byte 8)))
+    ((typep octets '(vector (unsigned-byte 8))) octets)
+    ((and (vectorp octets) (not (stringp octets)))
+     (coerce octets '(vector (unsigned-byte 8))))
+    (t
+     (error 'grpc-protocol:grpc-error
+            :status :internal
+            :message "gRPC response body must be octets"))))
+
+(defun %unframe-bounds (octets)
+  "Bounds of the single gRPC frame in OCTETS: (values buffer payload-start
+   payload-end compressed-p). Empty/missing body → an empty payload. Short
+   or truncated → GRPC-ERROR :internal."
+  (let ((buf (%body-octets octets)))
     (when (zerop (length buf))
-      (return-from unframe-message
-        (values (make-array 0 :element-type '(unsigned-byte 8)) nil)))
+      (return-from %unframe-bounds (values buf 0 0 nil)))
     (when (< (length buf) 5)
       (error 'grpc-protocol:grpc-error
              :status :internal
              :message "short grpc frame"))
-    (let* ((flag (aref buf 0))
-           (n (+ (ash (aref buf 1) 24)
-                 (ash (aref buf 2) 16)
-                 (ash (aref buf 3) 8)
-                 (aref buf 4)))
-           (compressed (plusp (logand flag 1))))
-      (when (> (+ 5 n) (length buf))
+    (multiple-value-bind (start end compressed) (%frame-bounds buf 0)
+      (unless start
         (error 'grpc-protocol:grpc-error
                :status :internal
                :message "truncated grpc frame"))
-      (values (subseq buf 5 (+ 5 n)) compressed))))
+      (values buf start end compressed))))
+
+(defun unframe-message (octets)
+  "Return (values payload compressed-p) from a single gRPC frame.
+   Empty/missing body → empty payload. Does not decompress. The payload is a
+   fresh copy, safe to keep; the decode path reads the frame in place
+   (%UNFRAME-BOUNDS)."
+  (multiple-value-bind (buf start end compressed) (%unframe-bounds octets)
+    (values (subseq buf start end) compressed)))
 
 (defun unframe-next (octets &key (start 0))
   "Parse one gRPC frame from OCTETS at START.
-   Incomplete → (values nil start). Else (values payload next-index compressed-p)."
-  (let ((buf (coerce octets '(vector (unsigned-byte 8))))
-        (end (length octets)))
-    (when (< (- end start) 5)
-      (return-from unframe-next (values nil start)))
-    (let* ((flag (aref buf start))
-           (n (+ (ash (aref buf (+ start 1)) 24)
-                 (ash (aref buf (+ start 2)) 16)
-                 (ash (aref buf (+ start 3)) 8)
-                 (aref buf (+ start 4))))
-           (compressed (plusp (logand flag 1))))
-      (when (> (+ start 5 n) end)
-        (return-from unframe-next (values nil start)))
-      (values (subseq buf (+ start 5) (+ start 5 n))
-              (+ start 5 n)
-              compressed))))
+   Incomplete → (values nil start). Else (values payload next-index compressed-p).
+   The payload is a fresh copy; the decode path uses %FRAME-BOUNDS."
+  (let ((buf (%body-octets octets)))
+    (multiple-value-bind (payload-start payload-end compressed) (%frame-bounds buf start)
+      (if payload-start
+          (values (subseq buf payload-start payload-end) payload-end compressed)
+          (values nil start)))))
 
 (defun concat-frames (payloads)
   "Join PAYLOADS into one request body of gRPC frames: one allocation, each

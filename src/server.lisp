@@ -236,31 +236,26 @@ writer thread."
       (%h2-flush h2)))
   stream)
 
-(defun %decode-accept-payload (payload compressed-p encoding)
-  (cond
-    ((not compressed-p) payload)
-    ((or (null encoding) (eq encoding :identity))
-     (error 'grpc-protocol:grpc-error
-            :status :internal
-            :message "compressed grpc frame without grpc-encoding"))
-    (t (decompress-payload encoding payload))))
+(defun %take-accept-frame (stream encoding)
+  "Next complete request frame from the accept body, or NIL. Handlers keep
+   what GRPC-RECV returns while the body grows, so it is a copy."
+  (let ((body (%body-octets (%h2-body (http2-accept-h2 stream)))))
+    (multiple-value-bind (start end compressed-p)
+        (%frame-bounds body (http2-accept-body-pos stream))
+      (when start
+        (setf (http2-accept-body-pos stream) end)
+        (multiple-value-call #'%payload-copy
+          (%frame-payload body start end compressed-p encoding))))))
 
 (defun %read-accept-frame (stream)
   (let ((h2 (http2-accept-h2 stream))
         (encoding (http2-accept-request-encoding stream)))
     (loop
-      (multiple-value-bind (payload next compressed-p)
-          (unframe-next (%h2-body h2) :start (http2-accept-body-pos stream))
+      (let ((payload (%take-accept-frame stream encoding)))
         (when payload
-          (setf (http2-accept-body-pos stream) next)
-          (return (%decode-accept-payload payload compressed-p encoding)))
+          (return payload))
         (when (%peer-ended-p h2)
-          (multiple-value-bind (payload2 next2 compressed2)
-              (unframe-next (%h2-body h2) :start (http2-accept-body-pos stream))
-            (when payload2
-              (setf (http2-accept-body-pos stream) next2)
-              (return (%decode-accept-payload payload2 compressed2 encoding))))
-          (return :eof))
+          (return (or (%take-accept-frame stream encoding) :eof)))
         (%pump-h2 h2)))))
 
 (defmethod grpc-protocol:grpc-send ((stream http2-grpc-accept-stream) message &key end)

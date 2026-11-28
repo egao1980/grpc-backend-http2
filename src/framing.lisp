@@ -26,7 +26,9 @@
 
 (defun unframe-message (octets)
   "Return (values payload compressed-p) from a single gRPC frame.
-   Empty/missing body → empty payload. Does not decompress."
+   Empty/missing body → empty payload. Does not decompress. The payload is a
+   copy: codecs take whole octet vectors, and stream bodies keep growing.
+   Views need codecs that take (octets start end) (arrow-protocol#8, phase 4)."
   (let ((buf (cond
                ((null octets)
                 (make-array 0 :element-type '(unsigned-byte 8)))
@@ -75,11 +77,22 @@
               compressed))))
 
 (defun concat-frames (payloads)
-  "Join PAYLOADS into one request body of gRPC frames."
-  (if (null payloads)
-      (make-array 0 :element-type '(unsigned-byte 8))
-      (apply #'concatenate '(vector (unsigned-byte 8))
-             (mapcar #'frame-message payloads))))
+  "Join PAYLOADS into one request body of gRPC frames: one allocation, each
+   payload copied once (#12; framing each and then CONCATENATE copied every
+   byte twice). APPLY on a long payload list could also exceed
+   CALL-ARGUMENTS-LIMIT."
+  (let* ((total (loop for p in payloads sum (+ 5 (length p))))
+         (out (make-array total :element-type '(unsigned-byte 8)))
+         (i 0))
+    (dolist (p payloads out)
+      (let ((n (length p)))
+        (setf (aref out i) 0
+              (aref out (+ i 1)) (ldb (byte 8 24) n)
+              (aref out (+ i 2)) (ldb (byte 8 16) n)
+              (aref out (+ i 3)) (ldb (byte 8 8) n)
+              (aref out (+ i 4)) (ldb (byte 8 0) n))
+        (replace out p :start1 (+ i 5))
+        (incf i (+ 5 n))))))
 
 (defun grpc-status-code (status)
   "Keyword / integer / digit string → grpc-status wire integer (0..16), else 2."

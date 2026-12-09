@@ -1,7 +1,7 @@
 (defsystem "grpc-backend-http2"
   :version "0.5.0"
   :description "HTTP/2 (http-protocol) backend for grpc-protocol — client + TLS accept loop"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "grpc-protocol" "0.2.0")
                (:version "http-protocol" "0.3.9")

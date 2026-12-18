@@ -1,9 +1,9 @@
 (defsystem "grpc-backend-http2"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "HTTP/2 (http-protocol) backend for grpc-protocol — client + TLS accept loop"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "grpc-protocol" "0.2.0")
+  :depends-on ((:version "grpc-protocol" "0.3.0")
                (:version "http-protocol" "0.3.9")
                "http-encoding-chipz"
                "http-server-protocol"
@@ -20,7 +20,8 @@
   :in-order-to ((test-op (test-op "grpc-backend-http2/tests"))))
 
 (defsystem "grpc-backend-http2/tests"
-  :depends-on ("grpc-backend-http2" (:version "protobuf-protocol" "0.3.0") "rove" "bordeaux-threads")
+  :depends-on ("grpc-backend-http2" (:version "protobuf-protocol" "0.3.0") "rove" "bordeaux-threads"
+               "http-backend-async" "event-backend-libuv")
   :pathname "tests"
   :serial t
   :components ((:file "package")

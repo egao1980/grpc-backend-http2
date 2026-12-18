@@ -349,6 +349,63 @@
              (grpc-protocol:find-grpc-method-handler
               handlers "/echo.Echo/Chat"))))))
 
+;;; grpc-backend-http2#17: accept streams carry the call's metadata.
+
+(defun %tls-file (name)
+  (merge-pathnames (concatenate 'string "parity/tls/" name)
+                   (asdf:system-source-directory "grpc-backend-http2")))
+
+(defun %loopback-http ()
+  "http-backend-async × libuv, HTTP/2 on: the stack's own client."
+  (let ((eb (event-backend-libuv:make-libuv-backend)))
+    (setf http-backend-async:*event-backend-maker* (lambda () eb))
+    (http-backend-async:ensure-http2)
+    (http-backend-async:make-async-backend)))
+
+(deftest live-handler-reads-request-metadata
+  (let* ((seen nil)
+         (server (grpc-protocol:grpc-serve
+                  (list (grpc-protocol:make-grpc-method-handler
+                         "/t.S/Echo"
+                         (lambda (request stream)
+                           (setf seen (grpc-protocol:grpc-accept-stream-metadata stream))
+                           request)))
+                  :port 0
+                  :credentials (list :ssl :cert (%tls-file "cert.pem")
+                                     :key (%tls-file "key.pem"))
+                  :backend (grpc-backend-http2:make-http2-grpc-backend))))
+    (unwind-protect
+         (let* ((http (%loopback-http))
+                (ch (grpc-protocol:grpc-connect
+                     (format nil "127.0.0.1:~D" (grpc-protocol:grpc-server-port server))
+                     :credentials :ssl
+                     :backend (grpc-backend-http2:make-http2-grpc-backend)
+                     :metadata (list :http-backend http
+                                     :http-client (http-protocol:make-http-client
+                                                   http :http-version :http/2 :verify nil)
+                                     :authorization "Bearer alice"))))
+           (unwind-protect
+                (ok (equalp #(1 2 3)
+                            (grpc-protocol:grpc-call
+                             ch "/t.S/Echo"
+                             (coerce #(1 2 3) '(vector (unsigned-byte 8)))
+                             :timeout 5
+                             :metadata '(:x-tag "a" :trace-bin "AQID"))))
+             (grpc-protocol:grpc-close ch))
+           (ok (typep (grpc-protocol:grpc-accept-stream-metadata
+                       (make-instance 'grpc-backend-http2:http2-grpc-accept-stream
+                                      :channel nil :method "/x" :h2 nil))
+                      'list))
+           (ok (equal "Bearer alice" (grpc-protocol:grpc-metadata-value seen "authorization"))
+               "channel metadata reaches the handler")
+           (ok (equal "a" (grpc-protocol:grpc-metadata-value seen "x-tag"))
+               "call metadata reaches the handler")
+           (ok (equalp #(1 2 3) (grpc-protocol:grpc-metadata-value seen "trace-bin"))
+               "-bin values arrive as octets")
+           (ok (null (grpc-protocol:grpc-metadata-value seen "grpc-timeout"))
+               "the transport's own headers are left out"))
+      (grpc-protocol:grpc-stop server))))
+
 (deftest bidi-send-after-recv
   "Interleaved send after first recv (http-body-pipe, not queued flush)."
   (let* ((http (make-instance 'mock-http-backend

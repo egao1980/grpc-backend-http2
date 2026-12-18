@@ -6,7 +6,7 @@
 (defclass http2-grpc-server (grpc-protocol:grpc-server)
   ((http-handler :initform nil :accessor http2-grpc-server-http-handler)))
 
-(defclass http2-grpc-accept-stream (grpc-protocol:grpc-stream)
+(defclass http2-grpc-accept-stream (grpc-protocol:grpc-accept-stream)
   ((h2 :initarg :h2 :accessor http2-accept-h2)
    (headers-sent-p :initform nil :accessor http2-accept-headers-sent-p)
    (finished-p :initform nil :accessor http2-accept-finished-p)
@@ -59,6 +59,17 @@
       (or (gethash name ht)
           (gethash (string-downcase name) ht)
           (gethash (string-upcase name) ht)))))
+
+(defun %request-metadata (h2)
+  "The call's metadata (grpc-protocol 0.3.0) from H2's request headers. The
+header table keeps one value per name (http-server-protocol#66)."
+  (let ((ht (ignore-errors
+              (http-server-backend-http2:http2-stream-request-headers h2))))
+    (when (hash-table-p ht)
+      (grpc-protocol:parse-grpc-metadata
+       (loop for k being the hash-keys of ht using (hash-value v)
+             when (and (stringp k) (stringp v))
+               collect (cons k v))))))
 
 (defun %grpc-content-type-p (h2)
   (let ((ct (%request-header h2 "content-type")))
@@ -311,6 +322,7 @@ writer thread."
          (stream (make-instance 'http2-grpc-accept-stream
                                 :channel nil
                                 :method method
+                                :metadata (%request-metadata h2)
                                 :h2 h2
                                 :request-encoding enc
                                 :response-compression enc)))

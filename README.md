@@ -18,6 +18,14 @@ Part of [cl-stack](https://github.com/egao1980/cl-stack) agent-wire
     (grpc-protocol:grpc-close ch)))
 ```
 
+0.6.0:
+
+- **Handlers read the call's metadata.** Accept streams are
+  `grpc-protocol:grpc-accept-stream` (grpc-protocol 0.3.0):
+  `(grpc-protocol:grpc-metadata-value (grpc-protocol:grpc-accept-stream-metadata stream) "authorization")`.
+  `-bin` values arrive as octets. A repeated key keeps only its last value
+  (the HTTP/2 server's header table, http-server-protocol#66).
+
 0.5.0:
 
 - **Frames are decoded in place.** With metadata `:response-class` and

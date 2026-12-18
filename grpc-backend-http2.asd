@@ -21,7 +21,7 @@
 
 (defsystem "grpc-backend-http2/tests"
   :depends-on ("grpc-backend-http2" (:version "protobuf-protocol" "0.3.0") "rove" "bordeaux-threads"
-               "http-backend-async" "event-backend-libuv")
+               "http-backend-async" "event-backend-libuv" "http2/client" "http2/server/threaded")
   :pathname "tests"
   :serial t
   :components ((:file "package")

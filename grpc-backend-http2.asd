@@ -20,7 +20,7 @@
   :in-order-to ((test-op (test-op "grpc-backend-http2/tests"))))
 
 (defsystem "grpc-backend-http2/tests"
-  :depends-on ("grpc-backend-http2" (:version "protobuf-protocol" "0.3.0") "rove" "bordeaux-threads"
+  :depends-on ("grpc-backend-http2" (:version "protobuf-protocol" "0.3.0") (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "bordeaux-threads"
                "http-backend-async" "event-backend-libuv" "http2/client" "http2/server/threaded")
   :pathname "tests"
   :serial t
